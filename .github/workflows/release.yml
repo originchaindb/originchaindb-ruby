@@ -1,0 +1,186 @@
+name: Release to RubyGems
+
+# Publishes one already-verified CI build of the originchaindb gem to RubyGems.org.
+# It never builds or rebuilds: it re-checks the exact sdk-verified-build
+# artifact from a successful CI run on main, then pushes that .gem file.
+#
+# Guards:
+# - Manual dispatch only (no tag or push trigger).
+# - The publish job runs in the `rubygems` environment. Configure required
+#   reviewers and restrict deployment branches to main before first use.
+# - RubyGems authentication uses trusted publishing (OIDC). No API key is stored.
+#   For the first release, register a pending trusted publisher on RubyGems.org.
+#
+# This workflow is not release authorization. Run it only after the
+# publishing hold in SDK-PUBLISHING.md has been lifted for this version.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ci_run_id:
+        description: "ID of the successful CI run on main to publish"
+        required: true
+        type: string
+      source_sha:
+        description: "Full 40-character commit SHA that the CI run built"
+        required: true
+        type: string
+      version:
+        description: "Expected gem version, e.g. 1.0.0.rc.1"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-rubygems
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Verify the approved build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+      attestations: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      CI_RUN: ${{ inputs.ci_run_id }}
+      SOURCE_SHA: ${{ inputs.source_sha }}
+      VERSION: ${{ inputs.version }}
+    steps:
+      - name: Check the CI run identity
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "source_sha must be a full 40-character SHA"; exit 1; }
+          [[ "$CI_RUN" =~ ^[0-9]+$ ]] || { echo "ci_run_id must be numeric"; exit 1; }
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9A-Za-z]+)*$ ]] || { echo "version must be a RubyGems version such as 1.0.0.rc.1"; exit 1; }
+          gh run view "$CI_RUN" --repo "$GITHUB_REPOSITORY" \
+            --json headSha,headBranch,event,status,conclusion,workflowName > run.json
+          python3 - <<'PY'
+          import json, os, sys
+          run = json.load(open("run.json"))
+          want = {"headSha": os.environ["SOURCE_SHA"], "headBranch": "main", "event": "push",
+                  "status": "completed", "conclusion": "success", "workflowName": "CI"}
+          bad = {k: {"found": run.get(k), "expected": v} for k, v in want.items() if run.get(k) != v}
+          if bad:
+              sys.exit(f"CI run does not match this release: {json.dumps(bad)}")
+          print("CI run matches source commit and succeeded on main")
+          PY
+
+      - name: Download the verified build
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0
+        with:
+          name: sdk-verified-build
+          path: release-files
+          run-id: ${{ inputs.ci_run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Check manifest, hashes, gem name and version
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import gzip, hashlib, json, os, re, sys, tarfile
+          from pathlib import Path
+          root = Path("release-files")
+          m = json.loads((root / "build.json").read_text())
+          version = os.environ["VERSION"]
+          errors = []
+          for key, env in (("source_repository", "GITHUB_REPOSITORY"), ("source_commit", "SOURCE_SHA"), ("workflow_run", "CI_RUN")):
+              if str(m.get(key)) != os.environ[env]:
+                  errors.append(f"manifest {key} is {m.get(key)!r}")
+          listed = {a["name"]: a for a in m.get("artifacts", [])}
+          present = {p.name for p in root.iterdir() if p.is_file() and p.name != "build.json"}
+          if set(listed) != present:
+              errors.append(f"files {sorted(present)} differ from manifest {sorted(listed)}")
+          for name in sorted(present & set(listed)):
+              data = (root / name).read_bytes()
+              if hashlib.sha256(data).hexdigest() != listed[name]["sha256"] or len(data) != listed[name]["bytes"]:
+                  errors.append(f"{name} hash or size does not match the manifest")
+          gems = sorted(n for n in present if n.endswith(".gem"))
+          if gems != ["originchaindb.gem"]:
+              errors.append(f"expected exactly originchaindb.gem, found {gems}")
+          else:
+              with tarfile.open(root / "originchaindb.gem") as outer:
+                  meta = gzip.decompress(outer.extractfile("metadata.gz").read()).decode()
+              name_m = re.search(r"^name: (\S+)$", meta, re.M)
+              ver_m = re.search(r"^version: !ruby/object:Gem::Version\n\s+version: (\S+)$", meta, re.M)
+              found = (name_m and name_m.group(1), ver_m and ver_m.group(1).strip("'\""))
+              if found != ("originchaindb", version):
+                  errors.append(f"gem metadata is {found[0]} {found[1]}, expected originchaindb {version}")
+          if errors:
+              sys.exit("Release candidate rejected:\n- " + "\n- ".join(errors))
+          print("Manifest, hashes, gem name and version match")
+          PY
+
+      - name: Verify signed provenance
+        run: |
+          set -euo pipefail
+          gh attestation verify release-files/originchaindb.gem --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/ci.yml" \
+            --source-digest "$SOURCE_SHA" --source-ref refs/heads/main
+
+      - name: Check the version is not already on RubyGems
+        run: |
+          set -euo pipefail
+          code=$(curl -sS -o /dev/null -w '%{http_code}' "https://rubygems.org/api/v2/rubygems/originchaindb/versions/$VERSION.json")
+          if [ "$code" != "404" ]; then
+            echo "originchaindb $VERSION already exists on RubyGems, or the check failed (HTTP $code). Published versions are immutable; choose a new version."
+            exit 1
+          fi
+
+      - name: Pass the checked gem to the publish job
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: rubygems-release-candidate
+          path: release-files/originchaindb.gem
+          if-no-files-found: error
+          retention-days: 3
+
+  publish:
+    name: Publish to RubyGems
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment:
+      name: rubygems
+      url: https://rubygems.org/gems/originchaindb/versions/${{ inputs.version }}
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0
+        with:
+          name: rubygems-release-candidate
+          path: dist
+      - uses: ruby/setup-ruby@aad2d1c00761d58c8c408393cea6f6f998991eaf
+        with:
+          ruby-version: "3.4"
+      - name: Exchange the GitHub OIDC token for a short-lived RubyGems key
+        uses: rubygems/configure-rubygems-credentials@c6ca7f4bac0e29c9bde8eeae0a0a986b27efa05f # v2.2.0
+      - name: Push the verified gem
+        run: gem push dist/originchaindb.gem
+
+  check-install:
+    name: Install the version from RubyGems
+    needs: publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      VERSION: ${{ inputs.version }}
+    steps:
+      - uses: ruby/setup-ruby@aad2d1c00761d58c8c408393cea6f6f998991eaf
+        with:
+          ruby-version: "3.4"
+      - name: Install the exact version in an isolated gem home
+        run: |
+          set -euo pipefail
+          export GEM_HOME="$RUNNER_TEMP/gems" GEM_PATH="$RUNNER_TEMP/gems"
+          for attempt in 1 2 3 4 5 6; do
+            if gem install originchaindb --version "$VERSION" --no-document --clear-sources --source https://rubygems.org/; then break; fi
+            [ "$attempt" = 6 ] && { echo "RubyGems did not serve originchaindb $VERSION"; exit 1; }
+            sleep 30
+          done
+          ruby -e 'require "originchaindb"; puts "Loaded originchaindb #{Gem.loaded_specs["originchaindb"].version}"'
